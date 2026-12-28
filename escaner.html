@@ -8,8 +8,8 @@
 *{box-sizing:border-box}
 body{font-family:system-ui,sans-serif;margin:0 auto;padding:16px;max-width:640px;background:#f4f5f7;color:#111}
 h1{font-size:1.3rem;margin:0 0 8px}
-input,button{font-size:1rem;padding:12px;border-radius:8px;border:1px solid #bbb}
-input[type=text]{width:100%;margin:4px 0 10px}
+input,textarea,button{font-family:inherit;font-size:1rem;padding:12px;border-radius:8px;border:1px solid #bbb}
+input[type=text],textarea{width:100%;margin:4px 0 10px}
 button{background:#1d4ed8;color:#fff;border:0;cursor:pointer}
 button.sec{background:#475569}button.del{background:#b91c1c}
 .fila{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.fila button{flex:1}
@@ -34,6 +34,10 @@ td button{padding:4px 8px}
 <input type="text" id="codigo" autocomplete="off">
 <label for="numero">Número</label>
 <input type="text" id="numero" inputmode="decimal" autocomplete="off">
+<label for="direccion">Dirección (opcional)</label>
+<div class="fila"><button type="button" id="bLeer">📷 Leer dirección</button></div>
+<input type="file" id="foto" accept="image/*" capture="environment" hidden>
+<textarea id="direccion" rows="3" style="width:100%;margin:4px 0 10px"></textarea>
 <label><input type="checkbox" id="auto"> Guardar al escanear con el mismo número</label>
 <div class="fila"><button id="bGuardar">Guardar</button></div>
 <div id="estado" role="status"></div>
@@ -49,13 +53,14 @@ td button{padding:4px 8px}
 </div>
 <input type="file" id="archivo" accept=".txt,.xml,text/plain,text/xml,application/xml" hidden>
 
-<table><thead><tr><th>Código</th><th>Fecha</th><th>Número</th><th></th></tr></thead><tbody id="lista"></tbody></table>
+<table><thead><tr><th>Código</th><th>Fecha</th><th>Número</th><th>Dirección</th><th></th></tr></thead><tbody id="lista"></tbody></table>
 <small>Se muestran los últimos 50; todos quedan guardados.</small>
 
-<script src="html5-qrcode.min.js"></script>
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
 <script>
 const $ = id => document.getElementById(id);
-const CAB = '#v1\tcodigo\tfecha\tnumero';
+const CAB = '#v1\tcodigo\tfecha\tnumero\tdireccion';
 let db, registros = [], lector, manejador = null, cola = Promise.resolve();
 let ultimo = '', visto = 0;
 
@@ -69,9 +74,9 @@ const esc = s => s.replace(/[\\\x00-\x1f]/g, c => c === '\\' ? '\\\\' : '\\u' + 
 const desesc = s => s.replace(/\\(\\|u([0-9a-f]{4}))/g, (m, a, h) => h ? String.fromCharCode(parseInt(h, 16)) : '\\');
 const xml = s => esc(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 
-const aTxt = () => [CAB, ...registros.map(r => [esc(r.codigo), r.fecha, esc(r.numero)].join('\t'))].join('\r\n') + '\r\n';
+const aTxt = () => [CAB, ...registros.map(r => [esc(r.codigo), r.fecha, esc(r.numero), esc(r.direccion || '')].join('\t'))].join('\r\n') + '\r\n';
 const aXml = () => '<?xml version="1.0" encoding="UTF-8"?>\n<registros esc="1">\n' + registros.map(r =>
-  `  <registro><codigo>${xml(r.codigo)}</codigo><fecha>${xml(r.fecha)}</fecha><numero>${xml(r.numero)}</numero></registro>`).join('\n') + '\n</registros>\n';
+  `  <registro><codigo>${xml(r.codigo)}</codigo><fecha>${xml(r.fecha)}</fecha><numero>${xml(r.numero)}</numero><direccion>${xml(r.direccion || '')}</direccion></registro>`).join('\n') + '\n</registros>\n';
 
 function leer(texto) {
   texto = texto.replace(/^\uFEFF/, '');
@@ -81,13 +86,13 @@ function leer(texto) {
     const f = doc.documentElement.getAttribute('esc') === '1' ? desesc : s => s;
     return [...doc.querySelectorAll('registro')].map(n => {
       const v = t => f(n.querySelector(t)?.textContent ?? '');
-      return { codigo: v('codigo'), fecha: v('fecha'), numero: v('numero') };
+      return { codigo: v('codigo'), fecha: v('fecha'), numero: v('numero'), direccion: v('direccion') };
     }).filter(r => r.codigo);
   }
   const lineas = texto.split(/\r?\n/);
   const f = lineas[0].startsWith('#v1') ? desesc : s => s;
   return lineas.filter(l => l && !l.startsWith('#')).map(l => l.split('\t'))
-    .filter(p => p.length >= 3 && p[0]).map(([c, fe, n]) => ({ codigo: f(c), fecha: fe, numero: f(n) }));
+    .filter(p => p.length >= 3 && p[0]).map(([c, fe, n, d]) => ({ codigo: f(c), fecha: fe, numero: f(n), direccion: f(d || '') }));
 }
 
 const tx = (modo, fn) => new Promise((ok, mal) => {
@@ -107,7 +112,7 @@ function pintar() {
   $('hoy').textContent = registros.filter(r => r.fecha.startsWith(h)).length;
   $('lista').replaceChildren(...registros.slice(-50).reverse().map(r => {
     const tr = document.createElement('tr');
-    for (const v of [r.codigo, r.fecha, r.numero]) tr.insertCell().textContent = v;
+    for (const v of [r.codigo, r.fecha, r.numero, r.direccion || '']) tr.insertCell().textContent = v;
     const b = document.createElement('button'); b.textContent = '✕'; b.className = 'del';
     b.onclick = async () => {
       if (!confirm('¿Borrar ' + r.codigo + '?')) return;
@@ -130,14 +135,16 @@ let guardando = false;
 async function guardar() {
   const codigo = $('codigo').value.trim(), numero = $('numero').value.trim().replace(',', '.');
   if (!db || guardando) return;
+  if (leyendo) return estado('Espera a que termine de leer la dirección', false);
   if (!codigo) return estado('Falta el código', false);
   if (!/^-?\d+(\.\d+)?$/.test(numero)) { $('numero').focus(); return estado('Escribe un número válido', false); }
   guardando = true;
   try {
-    await agregar([{ codigo, fecha: ahora(), numero }]);
+    await agregar([{ codigo, fecha: ahora(), numero, direccion: $('direccion').value.trim() }]);
     estado('Guardado: ' + codigo);
     navigator.vibrate?.(80);
     $('codigo').value = '';
+    $('direccion').value = '';
     if (!$('auto').checked) $('numero').value = '';
     $('codigo').focus();
   } catch (e) { estado('No se pudo guardar: ' + e.message, false); }
@@ -150,16 +157,16 @@ function recibido() {
 }
 
 $('bCam').onclick = async () => {
-  if (!window.Html5Qrcode) return estado('No cargó la librería de escaneo (falta html5-qrcode.min.js en la misma carpeta)', false);
+  if (!window.Html5Qrcode) return estado('No cargó la librería de escaneo (revisa internet)', false);
   if (lector) return;
   lector = new Html5Qrcode('camara');
   try {
-    await lector.start({ facingMode: 'environment' }, { fps: 10 }, texto => {
+    await lector.start({ facingMode: 'environment' }, { fps: 10, videoConstraints: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } } }, texto => {
       // La misma etiqueta no se repite mientras siga frente a la cámara
       const t = Date.now(), repetido = texto === ultimo && t - visto < 2000;
       if (texto === ultimo) visto = t;
       // En modo manual, esperar a que se guarde el código pendiente
-      if (repetido || (!$('auto').checked && $('codigo').value)) return;
+      if (leyendo || repetido || (!$('auto').checked && $('codigo').value)) return;
       ultimo = texto; visto = t;
       $('codigo').value = texto; recibido();
     });
@@ -170,6 +177,51 @@ $('bStop').onclick = async () => { if (!lector) return; await lector.stop(); lec
 $('codigo').onkeydown = e => { if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); if ($('codigo').value) recibido(); } };
 $('numero').onkeydown = e => { if (e.key === 'Enter') guardar(); };
 $('bGuardar').onclick = guardar;
+
+// Lectura de la dirección (OCR), todo en el dispositivo
+let ocr = null, leyendo = false;
+function motor() {
+  if (!ocr) {
+    ocr = Tesseract.createWorker('spa', 1, { errorHandler: e => console.error(e) })
+      .catch(e => { ocr = null; throw e; });
+  }
+  return ocr;
+}
+
+async function leerDireccion(fuente, ancho, alto) {
+  leyendo = true; $('bLeer').disabled = true;
+  estado('Leyendo dirección… no muevas al siguiente paquete');
+  try {
+    const escala = Math.min(1, 1600 / Math.max(ancho, alto));
+    const lienzo = document.createElement('canvas');
+    lienzo.width = Math.round(ancho * escala); lienzo.height = Math.round(alto * escala);
+    lienzo.getContext('2d').drawImage(fuente, 0, 0, lienzo.width, lienzo.height);
+    // Límite de tiempo para no dejar la captura bloqueada
+    let reloj;
+    const limite = new Promise((_, mal) => reloj = setTimeout(() => mal(new Error('tardó demasiado')), 45000));
+    const res = await Promise.race([motor().then(w => w.recognize(lienzo)), limite]).finally(() => clearTimeout(reloj));
+    const texto = res.data.text.split('\n').map(l => l.trim()).filter(Boolean).join('\n');
+    if (!texto) return estado('No se encontró texto. Acerca la etiqueta y mejora la luz', false);
+    $('direccion').value = texto;
+    estado('Revisa y corrige la dirección antes de guardar');
+  } catch (e) {
+    ocr?.then(w => w.terminate()).catch(() => {}); ocr = null;
+    estado('No se pudo leer. Revisa internet e inténtalo de nuevo', false);
+  } finally { leyendo = false; $('bLeer').disabled = false; }
+}
+
+$('bLeer').onclick = () => {
+  if (!window.Tesseract) return estado('No cargó el lector de texto (revisa internet)', false);
+  const v = document.querySelector('#camara video');
+  if (v && v.videoWidth) leerDireccion(v, v.videoWidth, v.videoHeight);
+  else $('foto').click();
+};
+$('foto').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try { const img = await createImageBitmap(f); await leerDireccion(img, img.width, img.height); }
+  catch { estado('No se pudo abrir la foto', false); }
+  e.target.value = '';
+};
 
 function descargar(texto, ext, tipo) {
   const a = document.createElement('a');
@@ -187,7 +239,7 @@ $('archivo').onchange = async e => {
     const leidos = leer(await f.text());
     if (!leidos.length) throw new Error('no hay registros reconocibles');
     // Omite los que ya existen, sin perder repetidos legítimos
-    const k = r => JSON.stringify([r.codigo, r.fecha, r.numero]), cuenta = new Map();
+    const k = r => JSON.stringify([r.codigo, r.fecha, r.numero, r.direccion || '']), cuenta = new Map();
     registros.forEach(r => cuenta.set(k(r), (cuenta.get(k(r)) || 0) + 1));
     const nuevos = leidos.filter(r => { const n = cuenta.get(k(r)) || 0; if (n) cuenta.set(k(r), n - 1); return !n; });
     await agregar(nuevos);
@@ -206,8 +258,8 @@ if (window.showSaveFilePicker) {
       if (previo.trim()) {
         const leidos = leer(previo);
         if (!leidos.length) { manejador = null; return estado('Ese archivo tiene otro contenido; elige uno nuevo', false); }
-        const ya = new Set(registros.map(r => JSON.stringify([r.codigo, r.fecha, r.numero])));
-        await agregar(leidos.filter(r => !ya.has(JSON.stringify([r.codigo, r.fecha, r.numero]))));
+        const ya = new Set(registros.map(r => JSON.stringify([r.codigo, r.fecha, r.numero, r.direccion || ''])));
+        await agregar(leidos.filter(r => !ya.has(JSON.stringify([r.codigo, r.fecha, r.numero, r.direccion || '']))));
       } else escribirArchivo();
       estado('Guardado automático en ' + manejador.name);
     } catch (e) { if (e.name !== 'AbortError') { manejador = null; estado('No se pudo usar el archivo', false); } }
@@ -230,8 +282,8 @@ peticion.onsuccess = () => {
 };
 peticion.onerror = () => estado('Este navegador no permite guardar datos', false);
 
-// Sin conexión en celular: solo aplica si la página se abre por HTTPS o localhost
-if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+// Quita la copia sin conexión que instaló una versión anterior
+navigator.serviceWorker?.getRegistration().then(r => r?.unregister()).catch(() => {});
 </script>
 </body>
 </html>

@@ -1,0 +1,237 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Escáner de códigos</title>
+<style>
+*{box-sizing:border-box}
+body{font-family:system-ui,sans-serif;margin:0 auto;padding:16px;max-width:640px;background:#f4f5f7;color:#111}
+h1{font-size:1.3rem;margin:0 0 8px}
+input,button{font-size:1rem;padding:12px;border-radius:8px;border:1px solid #bbb}
+input[type=text]{width:100%;margin:4px 0 10px}
+button{background:#1d4ed8;color:#fff;border:0;cursor:pointer}
+button.sec{background:#475569}button.del{background:#b91c1c}
+.fila{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}.fila button{flex:1}
+#camara{width:100%}
+#estado{min-height:1.4em;font-weight:600;margin:6px 0}
+table{width:100%;border-collapse:collapse;font-size:.85rem;background:#fff}
+td,th{border-bottom:1px solid #ddd;padding:6px;text-align:left;word-break:break-all}
+td button{padding:4px 8px}
+</style>
+</head>
+<body>
+<h1>Escáner de códigos</h1>
+<div>Hoy: <b id="hoy">0</b> · Total: <b id="total">0</b></div>
+
+<div class="fila">
+  <button id="bCam">Iniciar cámara</button>
+  <button id="bStop" class="sec">Detener</button>
+</div>
+<div id="camara"></div>
+
+<label for="codigo">Código (cámara, lector o teclado)</label>
+<input type="text" id="codigo" autocomplete="off">
+<label for="numero">Número</label>
+<input type="text" id="numero" inputmode="decimal" autocomplete="off">
+<label><input type="checkbox" id="auto"> Guardar al escanear con el mismo número</label>
+<div class="fila"><button id="bGuardar">Guardar</button></div>
+<div id="estado" role="status"></div>
+
+<div class="fila">
+  <button id="bImp" class="sec">Importar TXT/XML</button>
+  <button id="bTxt" class="sec">Exportar TXT</button>
+  <button id="bXml" class="sec">Exportar XML</button>
+</div>
+<div class="fila">
+  <button id="bArchivo" class="sec" hidden>Guardar automático en un archivo TXT</button>
+  <button id="bBorrar" class="del">Borrar todo</button>
+</div>
+<input type="file" id="archivo" accept=".txt,.xml,text/plain,text/xml,application/xml" hidden>
+
+<table><thead><tr><th>Código</th><th>Fecha</th><th>Número</th><th></th></tr></thead><tbody id="lista"></tbody></table>
+<small>Se muestran los últimos 50; todos quedan guardados.</small>
+
+<script src="html5-qrcode.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const CAB = '#v1\tcodigo\tfecha\tnumero';
+let db, registros = [], lector, manejador = null, cola = Promise.resolve();
+let ultimo = '', visto = 0;
+
+const estado = (t, ok = true) => { $('estado').textContent = t; $('estado').style.color = ok ? '#15803d' : '#b91c1c'; };
+const dos = n => String(n).padStart(2, '0');
+const dia = d => `${d.getFullYear()}-${dos(d.getMonth()+1)}-${dos(d.getDate())}`;
+const ahora = () => { const d = new Date(); return `${dia(d)} ${dos(d.getHours())}:${dos(d.getMinutes())}:${dos(d.getSeconds())}`; };
+
+// Escapa tabuladores, saltos de línea y caracteres de control (p. ej. GS1)
+const esc = s => s.replace(/[\\\x00-\x1f]/g, c => c === '\\' ? '\\\\' : '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
+const desesc = s => s.replace(/\\(\\|u([0-9a-f]{4}))/g, (m, a, h) => h ? String.fromCharCode(parseInt(h, 16)) : '\\');
+const xml = s => esc(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+
+const aTxt = () => [CAB, ...registros.map(r => [esc(r.codigo), r.fecha, esc(r.numero)].join('\t'))].join('\r\n') + '\r\n';
+const aXml = () => '<?xml version="1.0" encoding="UTF-8"?>\n<registros esc="1">\n' + registros.map(r =>
+  `  <registro><codigo>${xml(r.codigo)}</codigo><fecha>${xml(r.fecha)}</fecha><numero>${xml(r.numero)}</numero></registro>`).join('\n') + '\n</registros>\n';
+
+function leer(texto) {
+  texto = texto.replace(/^\uFEFF/, '');
+  if (texto.trimStart().startsWith('<')) {
+    const doc = new DOMParser().parseFromString(texto.trim(), 'application/xml');
+    if (doc.querySelector('parsererror')) throw new Error('XML no válido');
+    const f = doc.documentElement.getAttribute('esc') === '1' ? desesc : s => s;
+    return [...doc.querySelectorAll('registro')].map(n => {
+      const v = t => f(n.querySelector(t)?.textContent ?? '');
+      return { codigo: v('codigo'), fecha: v('fecha'), numero: v('numero') };
+    }).filter(r => r.codigo);
+  }
+  const lineas = texto.split(/\r?\n/);
+  const f = lineas[0].startsWith('#v1') ? desesc : s => s;
+  return lineas.filter(l => l && !l.startsWith('#')).map(l => l.split('\t'))
+    .filter(p => p.length >= 3 && p[0]).map(([c, fe, n]) => ({ codigo: f(c), fecha: fe, numero: f(n) }));
+}
+
+const tx = (modo, fn) => new Promise((ok, mal) => {
+  const t = db.transaction('r', modo); fn(t.objectStore('r'));
+  t.oncomplete = ok; t.onerror = t.onabort = () => mal(t.error);
+});
+
+async function agregar(nuevos) {
+  await tx('readwrite', s => nuevos.forEach(r => { const q = s.add(r); q.onsuccess = () => r.id = q.result; }));
+  registros.push(...nuevos);
+  pintar(); escribirArchivo();
+}
+
+function pintar() {
+  const h = dia(new Date());
+  $('total').textContent = registros.length;
+  $('hoy').textContent = registros.filter(r => r.fecha.startsWith(h)).length;
+  $('lista').replaceChildren(...registros.slice(-50).reverse().map(r => {
+    const tr = document.createElement('tr');
+    for (const v of [r.codigo, r.fecha, r.numero]) tr.insertCell().textContent = v;
+    const b = document.createElement('button'); b.textContent = '✕'; b.className = 'del';
+    b.onclick = async () => {
+      if (!confirm('¿Borrar ' + r.codigo + '?')) return;
+      await tx('readwrite', s => s.delete(r.id));
+      registros = registros.filter(x => x !== r); pintar(); escribirArchivo();
+    };
+    tr.insertCell().append(b);
+    return tr;
+  }));
+}
+
+function escribirArchivo() {
+  if (!manejador) return;
+  cola = cola.then(async () => {
+    const w = await manejador.createWritable(); await w.write(aTxt()); await w.close();
+  }).catch(() => estado('Guardado en el navegador, pero NO en el archivo. Vuelve a elegirlo.', false));
+}
+
+let guardando = false;
+async function guardar() {
+  const codigo = $('codigo').value.trim(), numero = $('numero').value.trim().replace(',', '.');
+  if (!db || guardando) return;
+  if (!codigo) return estado('Falta el código', false);
+  if (!/^-?\d+(\.\d+)?$/.test(numero)) { $('numero').focus(); return estado('Escribe un número válido', false); }
+  guardando = true;
+  try {
+    await agregar([{ codigo, fecha: ahora(), numero }]);
+    estado('Guardado: ' + codigo);
+    navigator.vibrate?.(80);
+    $('codigo').value = '';
+    if (!$('auto').checked) $('numero').value = '';
+    $('codigo').focus();
+  } catch (e) { estado('No se pudo guardar: ' + e.message, false); }
+  finally { guardando = false; }
+}
+
+function recibido() {
+  if ($('auto').checked) guardar();
+  else { $('numero').focus(); estado('Código leído. Escribe el número y pulsa Enter.'); }
+}
+
+$('bCam').onclick = async () => {
+  if (!window.Html5Qrcode) return estado('No cargó la librería de escaneo (falta html5-qrcode.min.js en la misma carpeta)', false);
+  if (lector) return;
+  lector = new Html5Qrcode('camara');
+  try {
+    await lector.start({ facingMode: 'environment' }, { fps: 10 }, texto => {
+      // La misma etiqueta no se repite mientras siga frente a la cámara
+      const t = Date.now(), repetido = texto === ultimo && t - visto < 2000;
+      if (texto === ultimo) visto = t;
+      // En modo manual, esperar a que se guarde el código pendiente
+      if (repetido || (!$('auto').checked && $('codigo').value)) return;
+      ultimo = texto; visto = t;
+      $('codigo').value = texto; recibido();
+    });
+  } catch (e) { lector = null; estado('No se pudo abrir la cámara: requiere HTTPS y permiso', false); }
+};
+$('bStop').onclick = async () => { if (!lector) return; await lector.stop(); lector.clear(); lector = null; };
+
+$('codigo').onkeydown = e => { if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); if ($('codigo').value) recibido(); } };
+$('numero').onkeydown = e => { if (e.key === 'Enter') guardar(); };
+$('bGuardar').onclick = guardar;
+
+function descargar(texto, ext, tipo) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([texto], { type: tipo }));
+  a.download = `codigos_${dia(new Date())}.${ext}`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+$('bTxt').onclick = () => descargar(aTxt(), 'txt', 'text/plain');
+$('bXml').onclick = () => descargar(aXml(), 'xml', 'application/xml');
+
+$('bImp').onclick = () => $('archivo').click();
+$('archivo').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  try {
+    const leidos = leer(await f.text());
+    if (!leidos.length) throw new Error('no hay registros reconocibles');
+    // Omite los que ya existen, sin perder repetidos legítimos
+    const k = r => JSON.stringify([r.codigo, r.fecha, r.numero]), cuenta = new Map();
+    registros.forEach(r => cuenta.set(k(r), (cuenta.get(k(r)) || 0) + 1));
+    const nuevos = leidos.filter(r => { const n = cuenta.get(k(r)) || 0; if (n) cuenta.set(k(r), n - 1); return !n; });
+    await agregar(nuevos);
+    estado(`Importados: ${nuevos.length}. Ya existían: ${leidos.length - nuevos.length}`);
+  } catch (err) { estado('No se importó: ' + err.message, false); }
+  e.target.value = '';
+};
+
+if (window.showSaveFilePicker) {
+  $('bArchivo').hidden = false;
+  $('bArchivo').onclick = async () => {
+    try {
+      manejador = await showSaveFilePicker({ suggestedName: 'codigos_auto.txt' });
+      // Conserva lo que ya tuviera el archivo elegido
+      const previo = await (await manejador.getFile()).text();
+      if (previo.trim()) {
+        const leidos = leer(previo);
+        if (!leidos.length) { manejador = null; return estado('Ese archivo tiene otro contenido; elige uno nuevo', false); }
+        const ya = new Set(registros.map(r => JSON.stringify([r.codigo, r.fecha, r.numero])));
+        await agregar(leidos.filter(r => !ya.has(JSON.stringify([r.codigo, r.fecha, r.numero]))));
+      } else escribirArchivo();
+      estado('Guardado automático en ' + manejador.name);
+    } catch (e) { if (e.name !== 'AbortError') { manejador = null; estado('No se pudo usar el archivo', false); } }
+  };
+}
+
+$('bBorrar').onclick = async () => {
+  if (prompt('Exporta antes. Para borrar todo escribe BORRAR') !== 'BORRAR') return;
+  manejador = null; // el archivo vinculado se conserva
+  await tx('readwrite', s => s.clear()); registros = []; pintar(); estado('Registros borrados');
+};
+
+const peticion = indexedDB.open('escaner', 1);
+peticion.onupgradeneeded = () => peticion.result.createObjectStore('r', { keyPath: 'id', autoIncrement: true });
+peticion.onsuccess = () => {
+  db = peticion.result;
+  const q = db.transaction('r').objectStore('r').getAll();
+  q.onsuccess = () => { registros = q.result; pintar(); };
+  navigator.storage?.persist?.();
+};
+peticion.onerror = () => estado('Este navegador no permite guardar datos', false);
+
+// Sin conexión en celular: solo aplica si la página se abre por HTTPS o localhost
+if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body>
+</html>
